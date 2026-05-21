@@ -1481,15 +1481,21 @@ def multi_stop_search(surface: xr.DataArray,
         segment_costs.append(float(seg_goal_cost))
         cumulative_cost += seg_goal_cost
 
+    # Preserve input attrs (res, crs, transform, nodatavals, etc.) and
+    # add the routing-specific keys on top.  Dropping the input attrs
+    # silently breaks downstream callers that read `res`/`crs` for
+    # cellsize-aware math (same class of bug as the sky_view_factor
+    # cellsize regression).
+    out_attrs = dict(surface.attrs)
+    out_attrs['waypoint_order'] = [tuple(wp) for wp in waypoints]
+    out_attrs['segment_costs'] = segment_costs
+    out_attrs['total_cost'] = cumulative_cost
+
     path_agg = xr.DataArray(
         path_data,
         coords=surface.coords,
         dims=surface.dims,
-        attrs={
-            'waypoint_order': [tuple(wp) for wp in waypoints],
-            'segment_costs': segment_costs,
-            'total_cost': cumulative_cost,
-        },
+        attrs=out_attrs,
     )
 
     return path_agg

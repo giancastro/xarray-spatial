@@ -962,6 +962,74 @@ def test_optimize_order_preserves_endpoints():
     assert tuple(order[-1]) == wp3
 
 
+def test_multi_stop_preserves_input_attrs():
+    """Input attrs (res, crs, transform, nodatavals) must survive routing.
+
+    Regression test: multi_stop_search used to overwrite the entire
+    attrs dict with only the routing keys, silently dropping
+    georeferencing metadata.  Downstream callers reading ``attrs['res']``
+    then fell back to coord-derived estimates (sometimes wrong on
+    non-uniform grids) -- same class of bug as the sky_view_factor
+    cellsize regression.
+    """
+    import xarray as xr
+    data = np.ones((8, 8))
+    raster = xr.DataArray(
+        data, dims=['y', 'x'],
+        attrs={
+            'res': (1.0, 1.0),
+            'crs': 'EPSG:5070',
+            'transform': (1.0, 0.0, 0.0, 0.0, -1.0, 7.0),
+            'nodatavals': [-9999],
+            '_FillValue': -9999,
+        },
+    )
+    raster['y'] = np.linspace(7, 0, 8)
+    raster['x'] = np.linspace(0, 7, 8)
+
+    wp0 = (7.0, 0.0)
+    wp1 = (3.0, 3.0)
+    wp2 = (0.0, 7.0)
+
+    result = multi_stop_search(raster, [wp0, wp1, wp2])
+
+    # Routing keys still emitted
+    assert 'waypoint_order' in result.attrs
+    assert 'segment_costs' in result.attrs
+    assert 'total_cost' in result.attrs
+
+    # Input metadata preserved
+    assert result.attrs['res'] == (1.0, 1.0)
+    assert result.attrs['crs'] == 'EPSG:5070'
+    assert result.attrs['transform'] == (1.0, 0.0, 0.0, 0.0, -1.0, 7.0)
+    assert result.attrs['nodatavals'] == [-9999]
+    assert result.attrs['_FillValue'] == -9999
+
+
+@pytest.mark.skipif(not has_dask_array(), reason="Requires dask.Array")
+def test_multi_stop_preserves_input_attrs_dask():
+    """Attrs propagation must also hold on the dask backend."""
+    import xarray as xr
+    data = np.ones((8, 8))
+    raster = xr.DataArray(
+        data, dims=['y', 'x'],
+        attrs={'res': (1.0, 1.0), 'crs': 'EPSG:5070'},
+    )
+    raster['y'] = np.linspace(7, 0, 8)
+    raster['x'] = np.linspace(0, 7, 8)
+    raster.data = da.from_array(raster.data, chunks=(4, 4))
+
+    wp0 = (7.0, 0.0)
+    wp1 = (3.0, 3.0)
+    wp2 = (0.0, 7.0)
+
+    result = multi_stop_search(raster, [wp0, wp1, wp2])
+
+    assert result.attrs['res'] == (1.0, 1.0)
+    assert result.attrs['crs'] == 'EPSG:5070'
+    assert 'total_cost' in result.attrs
+
+
 # --- Cross-backend tests ---
 
 @pytest.mark.skipif(not has_dask_array(), reason="Requires dask.Array")
