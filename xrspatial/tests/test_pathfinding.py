@@ -1056,3 +1056,122 @@ class TestPathfindingInputValidation:
         too_many = [(i % 10, (i * 7) % 10) for i in range(_MAX_WAYPOINTS + 1)]
         with pytest.raises(ValueError, match=f"at most {_MAX_WAYPOINTS}"):
             multi_stop_search(s, too_many)
+
+
+# ---------------------------------------------------------------------------
+# Regression: API-consistency sweep 2026-05-21
+# ---------------------------------------------------------------------------
+# multi_stop_search used to (a) discard surface.attrs and (b) take only a
+# single combined `snap=` kwarg instead of the snap_start / snap_goal pair
+# that a_star_search exposes.  These tests pin both fixes.
+
+
+class TestMultiStopAttrsPreserved:
+    """multi_stop_search must preserve surface.attrs (parity with
+    a_star_search / cost_distance)."""
+
+    def _surface(self):
+        agg = _make_raster(np.ones((6, 6)))
+        agg.attrs['units'] = 'meters'
+        agg.attrs['_FillValue'] = -9999
+        agg.attrs['crs'] = 'EPSG:4326'
+        return agg
+
+    def test_input_attrs_preserved(self):
+        agg = self._surface()
+        result = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert result.attrs.get('units') == 'meters'
+        assert result.attrs.get('_FillValue') == -9999
+        assert result.attrs.get('crs') == 'EPSG:4326'
+
+    def test_multi_stop_metadata_still_added(self):
+        agg = self._surface()
+        result = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert 'waypoint_order' in result.attrs
+        assert 'segment_costs' in result.attrs
+        assert 'total_cost' in result.attrs
+
+    def test_metadata_overrides_collision(self):
+        """If the surface already had one of the multi-stop keys, the new
+        value wins."""
+        agg = self._surface()
+        agg.attrs['total_cost'] = 'STALE'
+        result = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert result.attrs['total_cost'] != 'STALE'
+        assert isinstance(result.attrs['total_cost'], float)
+
+    def test_input_attrs_not_mutated(self):
+        """multi_stop_search must not mutate the input DataArray's attrs."""
+        agg = self._surface()
+        snapshot = dict(agg.attrs)
+        _ = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert dict(agg.attrs) == snapshot
+        assert 'waypoint_order' not in agg.attrs
+
+
+class TestMultiStopSnapKwargs:
+    """multi_stop_search must accept snap_start / snap_goal and keep the
+    deprecated `snap` alias working with a warning."""
+
+    def _surface(self):
+        return _make_raster(np.ones((6, 6)))
+
+    def test_snap_start_snap_goal_accepted(self):
+        agg = self._surface()
+        # Plain valid waypoints -- snapping is a no-op but the signature
+        # must accept both kwargs.
+        result = multi_stop_search(
+            agg, [(5.0, 0.0), (0.0, 5.0)],
+            snap_start=True, snap_goal=True,
+        )
+        assert result.shape == agg.shape
+
+    def test_deprecated_snap_alias_warns(self):
+        agg = self._surface()
+        with pytest.warns(DeprecationWarning, match="snap="):
+            multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)], snap=True,
+            )
+
+    def test_deprecated_snap_routes_to_both(self):
+        """snap=True must behave the same as snap_start=True, snap_goal=True."""
+        agg = self._surface()
+        with pytest.warns(DeprecationWarning):
+            res_old = multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)], snap=True,
+            )
+        res_new = multi_stop_search(
+            agg, [(5.0, 0.0), (0.0, 5.0)],
+            snap_start=True, snap_goal=True,
+        )
+        np.testing.assert_allclose(
+            res_old.values, res_new.values, equal_nan=True,
+        )
+
+    def test_snap_and_new_kwargs_conflict_raises(self):
+        agg = self._surface()
+        with pytest.raises(TypeError, match="both"):
+            multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)],
+                snap=True, snap_start=True,
+            )
+
+    @pytest.mark.skipif(not has_dask_array(), reason="Requires dask.Array")
+    def test_snap_start_rejected_for_dask(self):
+        data = np.ones((5, 5))
+        agg = _make_raster(data, backend='dask+numpy', chunks=(3, 3))
+        with pytest.raises(ValueError, match="snap_start / snap_goal"):
+            multi_stop_search(
+                agg, [(4.0, 0.0), (0.0, 4.0)], snap_start=True,
+            )
+
+    def test_a_star_and_multi_stop_signature_parity(self):
+        """multi_stop_search must expose the same snap_start/snap_goal
+        kwargs that a_star_search does."""
+        import inspect
+        a_star_params = set(inspect.signature(a_star_search).parameters)
+        multi_params = set(inspect.signature(multi_stop_search).parameters)
+        assert 'snap_start' in a_star_params
+        assert 'snap_goal' in a_star_params
+        assert 'snap_start' in multi_params
+        assert 'snap_goal' in multi_params
