@@ -1284,7 +1284,8 @@ def _nearest_neighbor_2opt(dist, start, end):
 
 
 def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
-                             connectivity, snap, friction, search_radius):
+                             connectivity, snap_start, snap_goal,
+                             friction, search_radius):
     """Build pairwise cost matrix and solve TSP with fixed endpoints.
 
     Returns reordered waypoints list.
@@ -1302,7 +1303,7 @@ def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
                 surface, waypoints[i], waypoints[j],
                 barriers=barriers, x=x, y=y,
                 connectivity=connectivity,
-                snap_start=snap, snap_goal=snap,
+                snap_start=snap_start, snap_goal=snap_goal,
                 friction=friction, search_radius=search_radius,
             )
             seg_data = seg.data
@@ -1330,10 +1331,12 @@ def multi_stop_search(surface: xr.DataArray,
                       x: Optional[str] = 'x',
                       y: Optional[str] = 'y',
                       connectivity: int = 8,
-                      snap: bool = False,
+                      snap_start: bool = False,
+                      snap_goal: bool = False,
                       friction: xr.DataArray = None,
                       search_radius: Optional[int] = None,
-                      optimize_order: bool = False) -> xr.DataArray:
+                      optimize_order: bool = False,
+                      snap: Optional[bool] = None) -> xr.DataArray:
     """Find the least-cost path visiting a sequence of waypoints in order.
 
     Wraps :func:`a_star_search` to route through *N* waypoints,
@@ -1355,9 +1358,14 @@ def multi_stop_search(surface: xr.DataArray,
         Coordinate dimension names.
     connectivity : int, default=8
         4 or 8 connectivity.
-    snap : bool, default=False
-        Snap each waypoint to the nearest valid pixel.  Not supported
-        with dask-backed arrays.
+    snap_start : bool, default=False
+        Snap the *start* of each segment to the nearest valid pixel
+        before pathfinding.  Mirrors the same kwarg on
+        :func:`a_star_search`.  Not supported with dask-backed arrays.
+    snap_goal : bool, default=False
+        Snap the *goal* of each segment to the nearest valid pixel
+        before pathfinding.  Mirrors the same kwarg on
+        :func:`a_star_search`.  Not supported with dask-backed arrays.
     friction : xr.DataArray, optional
         Friction surface (same shape as *surface*).
     search_radius : int, optional
@@ -1365,12 +1373,20 @@ def multi_stop_search(surface: xr.DataArray,
     optimize_order : bool, default=False
         Reorder interior waypoints to minimize total cost.  Uses exact
         Held-Karp when N <= 12, nearest-neighbor + 2-opt otherwise.
+    snap : bool, optional
+        Deprecated alias.  When given, sets both ``snap_start`` and
+        ``snap_goal`` to the same value.  Emits ``DeprecationWarning``;
+        use ``snap_start`` / ``snap_goal`` instead.  Will be removed in
+        a future release.
 
     Returns
     -------
     xr.DataArray
-        Cumulative path cost surface.  Attributes include
-        ``waypoint_order``, ``segment_costs``, and ``total_cost``.
+        Cumulative path cost surface.  The input surface's coordinates,
+        dims, and ``attrs`` are preserved; three additional keys are
+        added to ``attrs``: ``waypoint_order``, ``segment_costs``, and
+        ``total_cost``.  If the input surface already defines those
+        keys, the new values override them.
 
     Raises
     ------
@@ -1378,7 +1394,26 @@ def multi_stop_search(surface: xr.DataArray,
         If the surface is not 2-D, fewer than two waypoints are given,
         waypoints fall outside the surface bounds, or a segment is
         unreachable.
+    TypeError
+        If both ``snap`` and ``snap_start`` / ``snap_goal`` are passed.
     """
+    # --- Deprecation shim for snap -> snap_start/snap_goal ---
+    if snap is not None:
+        if snap_start or snap_goal:
+            raise TypeError(
+                "multi_stop_search() received both deprecated `snap=` and "
+                "`snap_start=`/`snap_goal=`; pass only the new kwargs."
+            )
+        warnings.warn(
+            "multi_stop_search(snap=...) is deprecated; use "
+            "snap_start= and snap_goal= instead (mirrors a_star_search). "
+            "The `snap` alias will be removed in a future release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        snap_start = bool(snap)
+        snap_goal = bool(snap)
+
     # --- Input validation ---
     _validate_raster(surface, func_name='multi_stop_search',
                      name='surface', ndim=2)
@@ -1414,10 +1449,11 @@ def multi_stop_search(surface: xr.DataArray,
 
     surface_data = surface.data
     _is_dask = da is not None and isinstance(surface_data, da.Array)
-    if snap and _is_dask:
+    if (snap_start or snap_goal) and _is_dask:
         raise ValueError(
-            "snap is not supported with dask-backed arrays; "
-            "ensure waypoints are valid before calling multi_stop_search")
+            "snap_start / snap_goal are not supported with dask-backed "
+            "arrays; ensure waypoints are valid before calling "
+            "multi_stop_search")
 
     if optimize_order:
         if len(waypoints) < 3:
@@ -1428,7 +1464,8 @@ def multi_stop_search(surface: xr.DataArray,
         else:
             waypoints = _optimize_waypoint_order(
                 surface, list(waypoints), barriers, x, y,
-                connectivity, snap, friction, search_radius,
+                connectivity, snap_start, snap_goal,
+                friction, search_radius,
             )
 
     # --- Segment-by-segment routing ---
@@ -1444,7 +1481,7 @@ def multi_stop_search(surface: xr.DataArray,
             surface, waypoints[i], waypoints[i + 1],
             barriers=barriers, x=x, y=y,
             connectivity=connectivity,
-            snap_start=snap, snap_goal=snap,
+            snap_start=snap_start, snap_goal=snap_goal,
             friction=friction, search_radius=search_radius,
         )
         seg_data = seg.data
@@ -1455,10 +1492,10 @@ def multi_stop_search(surface: xr.DataArray,
 
         goal_py, goal_px = waypoint_pixels[i + 1]
 
-        # If snap is on, the actual goal pixel may differ from the
+        # If snap_goal is on, the actual goal pixel may differ from the
         # requested one.  Find the pixel with maximum finite cost
         # (the true goal of this segment).
-        if snap and not np.isfinite(seg_vals[goal_py, goal_px]):
+        if snap_goal and not np.isfinite(seg_vals[goal_py, goal_px]):
             finite = np.isfinite(seg_vals)
             if finite.any():
                 max_idx = np.nanargmax(seg_vals)
@@ -1481,15 +1518,19 @@ def multi_stop_search(surface: xr.DataArray,
         segment_costs.append(float(seg_goal_cost))
         cumulative_cost += seg_goal_cost
 
+    # Preserve the input surface's attrs (CRS, _FillValue, units, ...) and
+    # layer multi-stop metadata on top.  Matches a_star_search's attrs
+    # contract (pathfinding.py) and cost_distance's attrs preservation.
+    result_attrs = dict(surface.attrs)
+    result_attrs['waypoint_order'] = [tuple(wp) for wp in waypoints]
+    result_attrs['segment_costs'] = segment_costs
+    result_attrs['total_cost'] = cumulative_cost
+
     path_agg = xr.DataArray(
         path_data,
         coords=surface.coords,
         dims=surface.dims,
-        attrs={
-            'waypoint_order': [tuple(wp) for wp in waypoints],
-            'segment_costs': segment_costs,
-            'total_cost': cumulative_cost,
-        },
+        attrs=result_attrs,
     )
 
     return path_agg
