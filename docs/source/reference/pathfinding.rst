@@ -21,3 +21,4 @@ A* Pathfinding
     :toctree: _autosummary
 
     xrspatial.pathfinding.a_star_search
+    xrspatial.pathfinding.multi_stop_search

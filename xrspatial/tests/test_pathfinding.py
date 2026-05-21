@@ -1056,3 +1056,305 @@ class TestPathfindingInputValidation:
         too_many = [(i % 10, (i * 7) % 10) for i in range(_MAX_WAYPOINTS + 1)]
         with pytest.raises(ValueError, match=f"at most {_MAX_WAYPOINTS}"):
             multi_stop_search(s, too_many)
+
+
+# ---------------------------------------------------------------------------
+# Regression: API-consistency sweep 2026-05-21
+# ---------------------------------------------------------------------------
+# multi_stop_search used to (a) discard surface.attrs and (b) take only a
+# single combined `snap=` kwarg instead of the snap_start / snap_goal pair
+# that a_star_search exposes.  These tests pin both fixes.
+
+
+class TestMultiStopAttrsPreserved:
+    """multi_stop_search must preserve surface.attrs (parity with
+    a_star_search / cost_distance)."""
+
+    def _surface(self):
+        agg = _make_raster(np.ones((6, 6)))
+        agg.attrs['units'] = 'meters'
+        agg.attrs['_FillValue'] = -9999
+        agg.attrs['crs'] = 'EPSG:4326'
+        return agg
+
+    def test_input_attrs_preserved(self):
+        agg = self._surface()
+        result = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert result.attrs.get('units') == 'meters'
+        assert result.attrs.get('_FillValue') == -9999
+        assert result.attrs.get('crs') == 'EPSG:4326'
+
+    def test_multi_stop_metadata_still_added(self):
+        agg = self._surface()
+        result = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert 'waypoint_order' in result.attrs
+        assert 'segment_costs' in result.attrs
+        assert 'total_cost' in result.attrs
+
+    def test_metadata_overrides_collision(self):
+        """If the surface already had one of the multi-stop keys, the new
+        value wins."""
+        agg = self._surface()
+        agg.attrs['total_cost'] = 'STALE'
+        result = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert result.attrs['total_cost'] != 'STALE'
+        assert isinstance(result.attrs['total_cost'], float)
+
+    def test_input_attrs_not_mutated(self):
+        """multi_stop_search must not mutate the input DataArray's attrs."""
+        agg = self._surface()
+        snapshot = dict(agg.attrs)
+        _ = multi_stop_search(agg, [(5.0, 0.0), (0.0, 5.0)])
+        assert dict(agg.attrs) == snapshot
+        assert 'waypoint_order' not in agg.attrs
+
+
+class TestMultiStopSnapKwargs:
+    """multi_stop_search must accept snap_start / snap_goal and keep the
+    deprecated `snap` alias working with a warning."""
+
+    def _surface(self):
+        return _make_raster(np.ones((6, 6)))
+
+    def test_snap_start_snap_goal_accepted(self):
+        agg = self._surface()
+        # Plain valid waypoints — snapping is a no-op but the signature
+        # must accept both kwargs.
+        result = multi_stop_search(
+            agg, [(5.0, 0.0), (0.0, 5.0)],
+            snap_start=True, snap_goal=True,
+        )
+        assert result.shape == agg.shape
+
+    def test_deprecated_snap_alias_warns(self):
+        agg = self._surface()
+        with pytest.warns(DeprecationWarning, match="snap="):
+            multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)], snap=True,
+            )
+
+    def test_deprecated_snap_routes_to_both(self):
+        """snap=True must behave the same as snap_start=True, snap_goal=True."""
+        agg = self._surface()
+        with pytest.warns(DeprecationWarning):
+            res_old = multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)], snap=True,
+            )
+        res_new = multi_stop_search(
+            agg, [(5.0, 0.0), (0.0, 5.0)],
+            snap_start=True, snap_goal=True,
+        )
+        np.testing.assert_allclose(
+            res_old.values, res_new.values, equal_nan=True,
+        )
+
+    def test_snap_and_new_kwargs_conflict_raises(self):
+        agg = self._surface()
+        with pytest.raises(TypeError, match="both"):
+            multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)],
+                snap=True, snap_start=True,
+            )
+
+    @pytest.mark.skipif(not dask_array_available(), reason="dask not installed")
+    def test_snap_start_rejected_for_dask(self):
+        # create_test_raster defaults to res=(0.5, 0.5); pass res=(1.0,
+        # 1.0) so the waypoints below sit inside the surface bounds (the
+        # same convention _make_raster uses elsewhere in this file).
+        from xrspatial.tests.general_checks import create_test_raster
+        agg = create_test_raster(
+            np.ones((6, 6)), backend='dask+numpy',
+            attrs={'res': (1.0, 1.0), 'crs': 'EPSG: 5070'},
+        )
+        with pytest.raises(ValueError, match="snap_start / snap_goal"):
+            multi_stop_search(
+                agg, [(5.0, 0.0), (0.0, 5.0)], snap_start=True,
+            )
+
+    def test_a_star_and_multi_stop_signature_parity(self):
+        """multi_stop_search must expose the same snap_start/snap_goal
+        kwargs that a_star_search does."""
+        import inspect
+        a_star_params = set(inspect.signature(a_star_search).parameters)
+        multi_params = set(inspect.signature(multi_stop_search).parameters)
+        assert 'snap_start' in a_star_params
+        assert 'snap_goal' in a_star_params
+        assert 'snap_start' in multi_params
+        assert 'snap_goal' in multi_params
+
+
+# ---------------------------------------------------------------------------
+# Regression: optimize_order + snap_goal silently dropped snapped waypoints
+# ---------------------------------------------------------------------------
+# _optimize_waypoint_order built its pairwise cost matrix by reading
+# seg_vals at the ORIGINAL requested goal pixel, ignoring that snap_goal
+# may have moved the actual segment endpoint elsewhere.  The matrix entry
+# stayed at INF, _held_karp's reconstruction fell through with
+# best_last == -1, and it silently returned [start, end] -- dropping the
+# snapped waypoint from the tour.  Two layers of fix:
+#   (1) snap-aware goal lookup in the matrix builder (mirrors the main
+#       routing loop) so a snapped goal contributes a finite cost; and
+#   (2) defense-in-depth check on the solver's return so any future
+#       infeasibility (Held-Karp fallthrough or 2-opt INF tour) raises
+#       loudly instead of dropping waypoints.
+
+
+class TestOptimizeOrderSnapGoalDoesNotDropWaypoints:
+    """When snap_goal moves a segment endpoint, the optimizer must not
+    silently omit the snapped waypoint from the tour."""
+
+    def _nan_waypoint_raster(self):
+        """5x5 unit raster with a single NaN cell at (y=2, x=2).
+
+        Matches the reproduction in the issue body: an interior
+        waypoint sits on a NaN pixel so snap_goal moves it elsewhere
+        during a_star_search.
+        """
+        data = np.ones((5, 5), dtype=np.float64)
+        data[2, 2] = np.nan
+        return _make_raster(data)
+
+    def test_snap_goal_only_with_nan_waypoint_raises(self):
+        """User's exact reproduction.
+
+        With snap_goal=True but snap_start=False, the segment STARTING
+        from the NaN waypoint still cannot reach anything (a_star
+        cannot leave a non-crossable start without snap_start).  The
+        matrix row from that waypoint is therefore all INF and the
+        tour is infeasible.  The optimizer must raise ValueError
+        instead of silently dropping the waypoint from waypoint_order.
+        """
+        agg = self._nan_waypoint_raster()
+        start = (4.0, 0.0)
+        middle = (2.0, 2.0)  # on the NaN cell
+        end = (0.0, 4.0)
+
+        with pytest.warns(Warning, match="non crossable"):
+            with pytest.raises(ValueError, match="no feasible tour"):
+                multi_stop_search(
+                    agg, [start, middle, end],
+                    optimize_order=True, snap_goal=True,
+                )
+
+    def test_snap_both_with_nan_waypoint_keeps_waypoint(self):
+        """With snap_start=True AND snap_goal=True, the matrix builder
+        now finds the snapped goal in both directions, the matrix is
+        finite everywhere, and the returned tour includes the snapped
+        middle waypoint (not just [start, end])."""
+        agg = self._nan_waypoint_raster()
+        start = (4.0, 0.0)
+        middle = (2.0, 2.0)
+        end = (0.0, 4.0)
+
+        result = multi_stop_search(
+            agg, [start, middle, end],
+            optimize_order=True,
+            snap_start=True, snap_goal=True,
+        )
+        order = result.attrs['waypoint_order']
+        # All three waypoints survived; first and last are fixed
+        # endpoints; middle is at index 1.
+        assert len(order) == 3, (
+            f"snapped waypoint dropped from tour: got order={order}"
+        )
+        assert tuple(order[0]) == start
+        assert tuple(order[-1]) == end
+        # The middle is still at its requested coordinate -- the
+        # optimizer reports the user-supplied waypoint list reordered,
+        # not the snap-adjusted pixels.
+        assert tuple(order[1]) == middle
+        # Two segments were stitched, total finite, no NaN cost.
+        assert len(result.attrs['segment_costs']) == 2
+        assert np.isfinite(result.attrs['total_cost'])
+
+    def test_unreachable_interior_waypoint_raises(self):
+        """Defense-in-depth: an interior waypoint completely walled off
+        by barriers makes the tour infeasible under any snap setting.
+        The optimizer must raise instead of silently dropping it."""
+        # 7x7 raster of 1s; ring of 0-cost barriers isolates (3, 3).
+        data = np.ones((7, 7), dtype=np.float64)
+        data[2:5, 2] = 0.0
+        data[2:5, 4] = 0.0
+        data[2, 2:5] = 0.0
+        data[4, 2:5] = 0.0
+        data[3, 3] = 1.0  # the trapped interior cell
+        agg = _make_raster(data)
+
+        start = (6.0, 0.0)
+        trapped = (3.0, 3.0)
+        end = (0.0, 6.0)
+
+        with pytest.raises(ValueError, match="no feasible tour"):
+            multi_stop_search(
+                agg, [start, trapped, end],
+                optimize_order=True, barriers=[0],
+            )
+
+    def test_held_karp_does_not_drop_when_matrix_is_clean(self):
+        """Regression guard against the silent-fallthrough cousin of the
+        bug: when the matrix is fully finite and a tour exists,
+        _held_karp returns all n cities (not just [start, end])."""
+        from xrspatial.pathfinding import _held_karp
+        # 4-city symmetric, finite-everywhere distance matrix.
+        dist = [
+            [0.0, 1.0, 2.0, 3.0],
+            [1.0, 0.0, 1.5, 2.5],
+            [2.0, 1.5, 0.0, 1.0],
+            [3.0, 2.5, 1.0, 0.0],
+        ]
+        order, total = _held_karp(dist, 0, 3)
+        assert len(order) == 4
+        assert order[0] == 0 and order[-1] == 3
+        assert set(order) == {0, 1, 2, 3}
+        assert np.isfinite(total)
+
+    def test_held_karp_signals_infeasibility(self):
+        """When no tour through all interior cities exists, _held_karp
+        signals infeasibility either by returning a tour shorter than
+        n (current behavior, where the reconstruction falls through
+        with best_last == -1) or by returning all n cities with INF
+        total cost.  Either signal is caught by the optimizer's
+        combined ``len(order) != n or not np.isfinite(total_cost)``
+        check, so the assertion is intentionally permissive: it pins
+        the contract, not the specific shape Held-Karp returns
+        today.
+        """
+        from xrspatial.pathfinding import _held_karp
+        INF = float('inf')
+        # Cannot reach city 1 from anywhere.
+        dist = [
+            [0.0, INF, 1.0],
+            [INF, 0.0, INF],
+            [1.0, INF, 0.0],
+        ]
+        order, total = _held_karp(dist, 0, 2)
+        assert not np.isfinite(total)
+        assert len(order) != 3 or not np.isfinite(total)
+
+    def test_nearest_neighbor_2opt_signals_infeasibility(self):
+        """Analogous contract for the 2-opt branch (n > 12).
+
+        _nearest_neighbor_2opt always emits a full-length tour because
+        its greedy construction iterates ``remaining`` until empty.
+        On an infeasible matrix it still produces ``len(order) == n``,
+        but the total cost is INF (every edge from the trapped city
+        contributes +inf).  The optimizer's defense-in-depth check
+        relies on the ``not np.isfinite(total_cost)`` half of the
+        ``or`` to catch this case; this test pins that contract so
+        the 2-opt branch can never silently return an infeasible tour
+        as a valid one.
+        """
+        from xrspatial.pathfinding import _nearest_neighbor_2opt
+        INF = float('inf')
+        # 5-city matrix, city 2 cannot be reached from or leave to
+        # anything except itself.
+        dist = [
+            [0.0, 1.0, INF, 2.0, 3.0],
+            [1.0, 0.0, INF, 1.5, 2.5],
+            [INF, INF, 0.0, INF, INF],
+            [2.0, 1.5, INF, 0.0, 1.0],
+            [3.0, 2.5, INF, 1.0, 0.0],
+        ]
+        order, total = _nearest_neighbor_2opt(dist, 0, 4)
+        assert len(order) == 5  # 2-opt keeps all cities
+        assert not np.isfinite(total)  # but flags the tour as bad
