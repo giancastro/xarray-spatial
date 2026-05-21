@@ -1241,6 +1241,13 @@ def _held_karp(dist, start, end):
 def _nearest_neighbor_2opt(dist, start, end):
     """Heuristic TSP for large N: nearest-neighbor + 2-opt with fixed endpoints.
 
+    Uses an O(1) delta evaluation for each 2-opt swap (compare the two
+    removed edges against the two new edges) so each sweep is O(N^2)
+    instead of the O(N^3) naive recomputation.  For symmetric distance
+    matrices the reversed-segment interior cost is invariant; for
+    asymmetric matrices we still apply the swap when the boundary delta
+    is negative (the heuristic is not exact in that case anyway).
+
     Parameters
     ----------
     dist : 2-D array-like, shape (N, N)
@@ -1265,20 +1272,32 @@ def _nearest_neighbor_2opt(dist, start, end):
         cur = nearest
     tour.append(end)
 
-    # 2-opt local search (only swap interior segment, keep endpoints fixed)
     def _tour_cost(t):
         return sum(dist[t[i]][t[i + 1]] for i in range(len(t) - 1))
 
+    # 2-opt local search with O(1) delta per swap.  A 2-opt move on a
+    # symmetric matrix replaces edges (a, b) and (c, d) with (a, c)
+    # and (b, d) where b = tour[i], c = tour[j], a = tour[i-1],
+    # d = tour[j+1].  For asymmetric matrices we still use this as a
+    # cheap improving heuristic.
     improved = True
     while improved:
         improved = False
-        for i in range(1, len(tour) - 2):
-            for j in range(i + 1, len(tour) - 1):
-                # Reverse segment tour[i:j+1]
-                new_tour = tour[:i] + tour[i:j + 1][::-1] + tour[j + 1:]
-                if _tour_cost(new_tour) < _tour_cost(tour):
-                    tour = new_tour
+        m = len(tour) - 1  # last legal j index
+        for i in range(1, m - 1):
+            a = tour[i - 1]
+            b = tour[i]
+            d_ab = dist[a][b]
+            for j in range(i + 1, m):
+                c = tour[j]
+                d = tour[j + 1]
+                # cost change: -(a,b) - (c,d) + (a,c) + (b,d)
+                delta = (dist[a][c] + dist[b][d]) - (d_ab + dist[c][d])
+                if delta < -1e-12:
+                    tour[i:j + 1] = tour[i:j + 1][::-1]
                     improved = True
+                    b = tour[i]
+                    d_ab = dist[a][b]
 
     return tour, _tour_cost(tour)
 
@@ -1287,11 +1306,18 @@ def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
                              connectivity, snap, friction, search_radius):
     """Build pairwise cost matrix and solve TSP with fixed endpoints.
 
-    Returns reordered waypoints list.
+    Returns ``(reordered_waypoints, seg_cache)`` where *seg_cache* maps
+    ``(i, j)`` (indices into the *returned* waypoint list) to the
+    already-computed ``seg_vals`` numpy array so the caller can skip
+    re-running A* on those segments.  Segments with no path are omitted
+    from the cache.
     """
     n = len(waypoints)
     INF = float('inf')
     dist = [[INF] * n for _ in range(n)]
+    # Cache keyed by the original waypoint index pair to avoid stale
+    # references after reordering -- remapped to new indices below.
+    original_seg_cache: dict = {}
 
     for i in range(n):
         for j in range(n):
@@ -1314,6 +1340,7 @@ def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
             goal_cost = seg_vals[goal_py, goal_px]
             if np.isfinite(goal_cost):
                 dist[i][j] = goal_cost
+                original_seg_cache[(i, j)] = seg_vals
 
     # Fixed endpoints: first=0, last=n-1
     if n <= 12:
@@ -1321,7 +1348,16 @@ def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
     else:
         order, _ = _nearest_neighbor_2opt(dist, 0, n - 1)
 
-    return [waypoints[i] for i in order]
+    reordered = [waypoints[i] for i in order]
+    # Remap segment cache from original indices to new (reordered) indices.
+    seg_cache = {}
+    for new_i in range(len(order) - 1):
+        orig_i = order[new_i]
+        orig_j = order[new_i + 1]
+        if (orig_i, orig_j) in original_seg_cache:
+            seg_cache[(new_i, new_i + 1)] = original_seg_cache[(orig_i, orig_j)]
+
+    return reordered, seg_cache
 
 
 def multi_stop_search(surface: xr.DataArray,
@@ -1419,6 +1455,7 @@ def multi_stop_search(surface: xr.DataArray,
             "snap is not supported with dask-backed arrays; "
             "ensure waypoints are valid before calling multi_stop_search")
 
+    seg_cache: dict = {}
     if optimize_order:
         if len(waypoints) < 3:
             warnings.warn(
@@ -1426,7 +1463,7 @@ def multi_stop_search(surface: xr.DataArray,
                 stacklevel=2,
             )
         else:
-            waypoints = _optimize_waypoint_order(
+            waypoints, seg_cache = _optimize_waypoint_order(
                 surface, list(waypoints), barriers, x, y,
                 connectivity, snap, friction, search_radius,
             )
@@ -1440,18 +1477,24 @@ def multi_stop_search(surface: xr.DataArray,
     waypoint_pixels = [_get_pixel_id(wp, surface, x, y) for wp in waypoints]
 
     for i in range(len(waypoints) - 1):
-        seg = a_star_search(
-            surface, waypoints[i], waypoints[i + 1],
-            barriers=barriers, x=x, y=y,
-            connectivity=connectivity,
-            snap_start=snap, snap_goal=snap,
-            friction=friction, search_radius=search_radius,
-        )
-        seg_data = seg.data
-        if hasattr(seg_data, 'get'):
-            seg_vals = seg_data.get()  # cupy -> numpy
+        cached = seg_cache.get((i, i + 1))
+        if cached is not None:
+            # Reuse seg_vals from the optimize_order pairwise build to
+            # avoid re-running A* on segments we already solved.
+            seg_vals = cached
         else:
-            seg_vals = np.asarray(seg.values)
+            seg = a_star_search(
+                surface, waypoints[i], waypoints[i + 1],
+                barriers=barriers, x=x, y=y,
+                connectivity=connectivity,
+                snap_start=snap, snap_goal=snap,
+                friction=friction, search_radius=search_radius,
+            )
+            seg_data = seg.data
+            if hasattr(seg_data, 'get'):
+                seg_vals = seg_data.get()  # cupy -> numpy
+            else:
+                seg_vals = np.asarray(seg.values)
 
         goal_py, goal_px = waypoint_pixels[i + 1]
 
