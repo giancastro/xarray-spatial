@@ -1313,14 +1313,45 @@ def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
                 seg_vals = np.asarray(seg.values)
             goal_py, goal_px = _get_pixel_id(waypoints[j], surface, x, y)
             goal_cost = seg_vals[goal_py, goal_px]
+            # When snap_goal is on, a_star_search may have moved the
+            # actual segment goal to a nearby valid pixel.  The cost at
+            # the requested pixel is then non-finite, so reading there
+            # leaves dist[i][j] at INF and the TSP solver treats this
+            # waypoint as unreachable -- Held-Karp's reconstruction
+            # then silently returns [start, end] and the snapped
+            # waypoint is dropped from the tour.  Mirror the snap-aware
+            # goal lookup used by the main routing loop below so the
+            # pairwise matrix reflects the true segment cost.
+            if snap_goal and not np.isfinite(goal_cost):
+                if np.isfinite(seg_vals).any():
+                    max_idx = np.nanargmax(seg_vals)
+                    goal_cost = float(seg_vals.flat[max_idx])
             if np.isfinite(goal_cost):
                 dist[i][j] = goal_cost
 
     # Fixed endpoints: first=0, last=n-1
     if n <= 12:
-        order, _ = _held_karp(dist, 0, n - 1)
+        order, total_cost = _held_karp(dist, 0, n - 1)
     else:
-        order, _ = _nearest_neighbor_2opt(dist, 0, n - 1)
+        order, total_cost = _nearest_neighbor_2opt(dist, 0, n - 1)
+
+    # Defense-in-depth: detect infeasible tours and fail loudly instead
+    # of silently dropping waypoints.  Held-Karp's reconstruction can
+    # return [start, end] (len < n) when no tour through all interior
+    # cities exists; the greedy 2-opt path always emits a full-length
+    # tour but its total_cost is INF in the same case.  Either signal
+    # means some waypoint pair is unreachable under the current snap
+    # settings -- e.g. snap_start=False with an interior waypoint on a
+    # NaN cell makes every segment originating from that waypoint INF.
+    if len(order) != n or not np.isfinite(total_cost):
+        raise ValueError(
+            "multi_stop_search(optimize_order=True): no feasible tour "
+            "through all waypoints.  Some segment is unreachable under "
+            "the current snap_start / snap_goal settings.  Check that "
+            "interior waypoints fall on crossable pixels, or enable "
+            "snap_start / snap_goal so endpoints can be moved to the "
+            "nearest valid pixel."
+        )
 
     return [waypoints[i] for i in order]
 
@@ -1373,6 +1404,15 @@ def multi_stop_search(surface: xr.DataArray,
     optimize_order : bool, default=False
         Reorder interior waypoints to minimize total cost.  Uses exact
         Held-Karp when N <= 12, nearest-neighbor + 2-opt otherwise.
+        When ``snap_goal=True``, the pairwise cost matrix used by the
+        TSP solver is built using a snap-aware goal lookup that mirrors
+        the main routing loop, so a waypoint whose pixel is non-finite
+        contributes a finite cost based on its snapped neighbour
+        rather than leaving the matrix entry at infinity.  If any
+        waypoint remains unreachable -- e.g. ``snap_start=False`` with
+        an interior NaN waypoint, or an interior waypoint walled off
+        by barriers -- the optimizer raises ``ValueError`` instead of
+        silently dropping the unreachable waypoint from the tour.
     snap : bool, optional
         Deprecated alias.  When given, sets both ``snap_start`` and
         ``snap_goal`` to the same value.  Emits ``DeprecationWarning``;
@@ -1392,8 +1432,9 @@ def multi_stop_search(surface: xr.DataArray,
     ------
     ValueError
         If the surface is not 2-D, fewer than two waypoints are given,
-        waypoints fall outside the surface bounds, or a segment is
-        unreachable.
+        waypoints fall outside the surface bounds, a segment is
+        unreachable, or ``optimize_order=True`` cannot build a feasible
+        tour under the current ``snap_start`` / ``snap_goal`` settings.
     TypeError
         If both ``snap`` and ``snap_start`` / ``snap_goal`` are passed.
     """

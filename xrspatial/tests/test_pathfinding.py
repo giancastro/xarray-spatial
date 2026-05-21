@@ -1158,8 +1158,14 @@ class TestMultiStopSnapKwargs:
 
     @pytest.mark.skipif(not dask_array_available(), reason="dask not installed")
     def test_snap_start_rejected_for_dask(self):
+        # create_test_raster defaults to res=(0.5, 0.5); pass res=(1.0,
+        # 1.0) so the waypoints below sit inside the surface bounds (the
+        # same convention _make_raster uses elsewhere in this file).
         from xrspatial.tests.general_checks import create_test_raster
-        agg = create_test_raster(np.ones((6, 6)), backend='dask+numpy')
+        agg = create_test_raster(
+            np.ones((6, 6)), backend='dask+numpy',
+            attrs={'res': (1.0, 1.0), 'crs': 'EPSG: 5070'},
+        )
         with pytest.raises(ValueError, match="snap_start / snap_goal"):
             multi_stop_search(
                 agg, [(5.0, 0.0), (0.0, 5.0)], snap_start=True,
@@ -1176,3 +1182,148 @@ class TestMultiStopSnapKwargs:
         assert 'snap_start' in multi_params
         assert 'snap_goal' in multi_params
 
+
+# ---------------------------------------------------------------------------
+# Regression: optimize_order + snap_goal silently dropped snapped waypoints
+# ---------------------------------------------------------------------------
+# _optimize_waypoint_order built its pairwise cost matrix by reading
+# seg_vals at the ORIGINAL requested goal pixel, ignoring that snap_goal
+# may have moved the actual segment endpoint elsewhere.  The matrix entry
+# stayed at INF, _held_karp's reconstruction fell through with
+# best_last == -1, and it silently returned [start, end] -- dropping the
+# snapped waypoint from the tour.  Two layers of fix:
+#   (1) snap-aware goal lookup in the matrix builder (mirrors the main
+#       routing loop) so a snapped goal contributes a finite cost; and
+#   (2) defense-in-depth check on the solver's return so any future
+#       infeasibility (Held-Karp fallthrough or 2-opt INF tour) raises
+#       loudly instead of dropping waypoints.
+
+
+class TestOptimizeOrderSnapGoalDoesNotDropWaypoints:
+    """When snap_goal moves a segment endpoint, the optimizer must not
+    silently omit the snapped waypoint from the tour."""
+
+    def _nan_waypoint_raster(self):
+        """5x5 unit raster with a single NaN cell at (y=2, x=2).
+
+        Matches the reproduction in the issue body: an interior
+        waypoint sits on a NaN pixel so snap_goal moves it elsewhere
+        during a_star_search.
+        """
+        data = np.ones((5, 5), dtype=np.float64)
+        data[2, 2] = np.nan
+        return _make_raster(data)
+
+    def test_snap_goal_only_with_nan_waypoint_raises(self):
+        """User's exact reproduction.
+
+        With snap_goal=True but snap_start=False, the segment STARTING
+        from the NaN waypoint still cannot reach anything (a_star
+        cannot leave a non-crossable start without snap_start).  The
+        matrix row from that waypoint is therefore all INF and the
+        tour is infeasible.  The optimizer must raise ValueError
+        instead of silently dropping the waypoint from waypoint_order.
+        """
+        agg = self._nan_waypoint_raster()
+        start = (4.0, 0.0)
+        middle = (2.0, 2.0)  # on the NaN cell
+        end = (0.0, 4.0)
+
+        with pytest.warns(Warning, match="non crossable"):
+            with pytest.raises(ValueError, match="no feasible tour"):
+                multi_stop_search(
+                    agg, [start, middle, end],
+                    optimize_order=True, snap_goal=True,
+                )
+
+    def test_snap_both_with_nan_waypoint_keeps_waypoint(self):
+        """With snap_start=True AND snap_goal=True, the matrix builder
+        now finds the snapped goal in both directions, the matrix is
+        finite everywhere, and the returned tour includes the snapped
+        middle waypoint (not just [start, end])."""
+        agg = self._nan_waypoint_raster()
+        start = (4.0, 0.0)
+        middle = (2.0, 2.0)
+        end = (0.0, 4.0)
+
+        result = multi_stop_search(
+            agg, [start, middle, end],
+            optimize_order=True,
+            snap_start=True, snap_goal=True,
+        )
+        order = result.attrs['waypoint_order']
+        # All three waypoints survived; first and last are fixed
+        # endpoints; middle is at index 1.
+        assert len(order) == 3, (
+            f"snapped waypoint dropped from tour: got order={order}"
+        )
+        assert tuple(order[0]) == start
+        assert tuple(order[-1]) == end
+        # The middle is still at its requested coordinate -- the
+        # optimizer reports the user-supplied waypoint list reordered,
+        # not the snap-adjusted pixels.
+        assert tuple(order[1]) == middle
+        # Two segments were stitched, total finite, no NaN cost.
+        assert len(result.attrs['segment_costs']) == 2
+        assert np.isfinite(result.attrs['total_cost'])
+
+    def test_unreachable_interior_waypoint_raises(self):
+        """Defense-in-depth: an interior waypoint completely walled off
+        by barriers makes the tour infeasible under any snap setting.
+        The optimizer must raise instead of silently dropping it."""
+        # 7x7 raster of 1s; ring of 0-cost barriers isolates (3, 3).
+        data = np.ones((7, 7), dtype=np.float64)
+        data[2:5, 2] = 0.0
+        data[2:5, 4] = 0.0
+        data[2, 2:5] = 0.0
+        data[4, 2:5] = 0.0
+        data[3, 3] = 1.0  # the trapped interior cell
+        agg = _make_raster(data)
+
+        start = (6.0, 0.0)
+        trapped = (3.0, 3.0)
+        end = (0.0, 6.0)
+
+        with pytest.raises(ValueError, match="no feasible tour"):
+            multi_stop_search(
+                agg, [start, trapped, end],
+                optimize_order=True, barriers=[0],
+            )
+
+    def test_held_karp_does_not_drop_when_matrix_is_clean(self):
+        """Regression guard against the silent-fallthrough cousin of the
+        bug: when the matrix is fully finite and a tour exists,
+        _held_karp returns all n cities (not just [start, end])."""
+        from xrspatial.pathfinding import _held_karp
+        # 4-city symmetric, finite-everywhere distance matrix.
+        dist = [
+            [0.0, 1.0, 2.0, 3.0],
+            [1.0, 0.0, 1.5, 2.5],
+            [2.0, 1.5, 0.0, 1.0],
+            [3.0, 2.5, 1.0, 0.0],
+        ]
+        order, total = _held_karp(dist, 0, 3)
+        assert len(order) == 4
+        assert order[0] == 0 and order[-1] == 3
+        assert set(order) == {0, 1, 2, 3}
+        assert np.isfinite(total)
+
+    def test_held_karp_returns_len2_on_infeasible_matrix(self):
+        """Document _held_karp's current behavior on an infeasible
+        matrix: it returns [start, end] with INF total.  The optimizer
+        relies on this signal to raise -- if Held-Karp is later changed
+        to return a different shape, the optimizer's length check still
+        catches the inconsistency."""
+        from xrspatial.pathfinding import _held_karp
+        INF = float('inf')
+        # Cannot reach city 1 from anywhere.
+        dist = [
+            [0.0, INF, 1.0],
+            [INF, 0.0, INF],
+            [1.0, INF, 0.0],
+        ]
+        order, total = _held_karp(dist, 0, 2)
+        assert not np.isfinite(total)
+        # Either [0, 2] (current shape) or all 3 with INF total: both
+        # are caught by the optimizer's combined length + finite check.
+        assert len(order) != 3 or not np.isfinite(total)
