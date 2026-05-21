@@ -1308,12 +1308,17 @@ class TestOptimizeOrderSnapGoalDoesNotDropWaypoints:
         assert set(order) == {0, 1, 2, 3}
         assert np.isfinite(total)
 
-    def test_held_karp_returns_len2_on_infeasible_matrix(self):
-        """Document _held_karp's current behavior on an infeasible
-        matrix: it returns [start, end] with INF total.  The optimizer
-        relies on this signal to raise -- if Held-Karp is later changed
-        to return a different shape, the optimizer's length check still
-        catches the inconsistency."""
+    def test_held_karp_signals_infeasibility(self):
+        """When no tour through all interior cities exists, _held_karp
+        signals infeasibility either by returning a tour shorter than
+        n (current behavior, where the reconstruction falls through
+        with best_last == -1) or by returning all n cities with INF
+        total cost.  Either signal is caught by the optimizer's
+        combined ``len(order) != n or not np.isfinite(total_cost)``
+        check, so the assertion is intentionally permissive: it pins
+        the contract, not the specific shape Held-Karp returns
+        today.
+        """
         from xrspatial.pathfinding import _held_karp
         INF = float('inf')
         # Cannot reach city 1 from anywhere.
@@ -1324,6 +1329,32 @@ class TestOptimizeOrderSnapGoalDoesNotDropWaypoints:
         ]
         order, total = _held_karp(dist, 0, 2)
         assert not np.isfinite(total)
-        # Either [0, 2] (current shape) or all 3 with INF total: both
-        # are caught by the optimizer's combined length + finite check.
         assert len(order) != 3 or not np.isfinite(total)
+
+    def test_nearest_neighbor_2opt_signals_infeasibility(self):
+        """Analogous contract for the 2-opt branch (n > 12).
+
+        _nearest_neighbor_2opt always emits a full-length tour because
+        its greedy construction iterates ``remaining`` until empty.
+        On an infeasible matrix it still produces ``len(order) == n``,
+        but the total cost is INF (every edge from the trapped city
+        contributes +inf).  The optimizer's defense-in-depth check
+        relies on the ``not np.isfinite(total_cost)`` half of the
+        ``or`` to catch this case; this test pins that contract so
+        the 2-opt branch can never silently return an infeasible tour
+        as a valid one.
+        """
+        from xrspatial.pathfinding import _nearest_neighbor_2opt
+        INF = float('inf')
+        # 5-city matrix, city 2 cannot be reached from or leave to
+        # anything except itself.
+        dist = [
+            [0.0, 1.0, INF, 2.0, 3.0],
+            [1.0, 0.0, INF, 1.5, 2.5],
+            [INF, INF, 0.0, INF, INF],
+            [2.0, 1.5, INF, 0.0, 1.0],
+            [3.0, 2.5, INF, 1.0, 0.0],
+        ]
+        order, total = _nearest_neighbor_2opt(dist, 0, 4)
+        assert len(order) == 5  # 2-opt keeps all cities
+        assert not np.isfinite(total)  # but flags the tour as bad

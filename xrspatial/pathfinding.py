@@ -1167,6 +1167,34 @@ def a_star_search(surface: xr.DataArray,
 # Multi-stop routing
 # ---------------------------------------------------------------------------
 
+def _resolve_snapped_goal(seg_vals, goal_py, goal_px, snap_goal):
+    """Find the actual segment goal in a snap-aware A* cost surface.
+
+    When ``snap_goal=True`` and the requested goal cell is non-finite,
+    a_star_search has moved the search target to a nearby valid pixel;
+    the cumulative-cost surface peaks at that snapped goal.  This
+    helper returns ``(py, px, cost)`` for whichever cell is the true
+    goal: the requested one if its cost is finite (or snap_goal is
+    off), otherwise the cell with maximum finite cumulative cost.  If
+    no cell is finite, the requested ``(py, px)`` and its non-finite
+    cost are returned unchanged.
+
+    Both ``_optimize_waypoint_order`` (matrix builder) and the main
+    routing loop in ``multi_stop_search`` call this so the snap-aware
+    lookup stays consistent between the two; divergence between them
+    is exactly what caused the optimize_order snapped-waypoint-drop
+    bug.
+    """
+    cost = seg_vals[goal_py, goal_px]
+    if not snap_goal or np.isfinite(cost):
+        return goal_py, goal_px, cost
+    if not np.isfinite(seg_vals).any():
+        return goal_py, goal_px, cost
+    max_idx = np.nanargmax(seg_vals)
+    py, px = np.unravel_index(max_idx, seg_vals.shape)
+    return int(py), int(px), float(seg_vals[py, px])
+
+
 def _held_karp(dist, start, end):
     """Exact TSP with fixed start and end via Held-Karp bitmask DP.
 
@@ -1312,20 +1340,17 @@ def _optimize_waypoint_order(surface, waypoints, barriers, x, y,
             else:
                 seg_vals = np.asarray(seg.values)
             goal_py, goal_px = _get_pixel_id(waypoints[j], surface, x, y)
-            goal_cost = seg_vals[goal_py, goal_px]
             # When snap_goal is on, a_star_search may have moved the
-            # actual segment goal to a nearby valid pixel.  The cost at
-            # the requested pixel is then non-finite, so reading there
-            # leaves dist[i][j] at INF and the TSP solver treats this
-            # waypoint as unreachable -- Held-Karp's reconstruction
-            # then silently returns [start, end] and the snapped
-            # waypoint is dropped from the tour.  Mirror the snap-aware
-            # goal lookup used by the main routing loop below so the
-            # pairwise matrix reflects the true segment cost.
-            if snap_goal and not np.isfinite(goal_cost):
-                if np.isfinite(seg_vals).any():
-                    max_idx = np.nanargmax(seg_vals)
-                    goal_cost = float(seg_vals.flat[max_idx])
+            # segment goal to a nearby valid pixel; reading at the
+            # requested pixel would leave dist[i][j] at INF and the
+            # TSP solver would treat this waypoint as unreachable
+            # (the original optimize_order snapped-waypoint-drop bug).
+            # _resolve_snapped_goal returns the cost at the actual
+            # snapped goal so the pairwise matrix reflects the true
+            # segment cost.
+            _, _, goal_cost = _resolve_snapped_goal(
+                seg_vals, goal_py, goal_px, snap_goal,
+            )
             if np.isfinite(goal_cost):
                 dist[i][j] = goal_cost
 
@@ -1534,16 +1559,12 @@ def multi_stop_search(surface: xr.DataArray,
         goal_py, goal_px = waypoint_pixels[i + 1]
 
         # If snap_goal is on, the actual goal pixel may differ from the
-        # requested one.  Find the pixel with maximum finite cost
-        # (the true goal of this segment).
-        if snap_goal and not np.isfinite(seg_vals[goal_py, goal_px]):
-            finite = np.isfinite(seg_vals)
-            if finite.any():
-                max_idx = np.nanargmax(seg_vals)
-                goal_py, goal_px = np.unravel_index(max_idx, seg_vals.shape)
-                waypoint_pixels[i + 1] = (goal_py, goal_px)
-
-        seg_goal_cost = seg_vals[goal_py, goal_px]
+        # requested one.  Find the snap-displaced goal cell so the
+        # segment cost is read at the right place.
+        goal_py, goal_px, seg_goal_cost = _resolve_snapped_goal(
+            seg_vals, goal_py, goal_px, snap_goal,
+        )
+        waypoint_pixels[i + 1] = (goal_py, goal_px)
 
         if not np.isfinite(seg_goal_cost):
             raise ValueError(
